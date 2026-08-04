@@ -15,7 +15,10 @@ db.exec(`
     id TEXT PRIMARY KEY,
     username TEXT,
     firstName TEXT,
+    lastName TEXT,
+    nickname TEXT,
     playerId TEXT,
+    registeredAt TEXT,
     balance INTEGER NOT NULL DEFAULT 0,
     totalEarned INTEGER NOT NULL DEFAULT 0,
     totalSpent INTEGER NOT NULL DEFAULT 0,
@@ -58,6 +61,7 @@ db.exec(`
     reason TEXT NOT NULL,
     refType TEXT,
     refId TEXT,
+    adminId TEXT,
     createdAt TEXT NOT NULL
   );
 
@@ -81,7 +85,35 @@ db.exec(`
     amount INTEGER NOT NULL,
     payAmount INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
+    cardAdminId TEXT,
+    cardText TEXT,
     createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  -- Журнал дій адміністраторів: хто, кому, що саме зробив.
+  -- Пишеться на кожну дію, яка змінює баланс, статус замовлення або заявки,
+  -- тож власник клубу завжди бачить, який адмін що видав і кому продав.
+  CREATE TABLE IF NOT EXISTS admin_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    adminId TEXT NOT NULL,
+    adminName TEXT,
+    action TEXT NOT NULL,
+    targetUserId TEXT,
+    amount INTEGER,
+    details TEXT,
+    createdAt TEXT NOT NULL
+  );
+
+  -- Особисті реквізити адмінів: кожен вказує свою картку, на яку приймає оплату.
+  CREATE TABLE IF NOT EXISTS admin_cards (
+    adminId TEXT PRIMARY KEY,
+    adminName TEXT,
+    cardNumber TEXT,
+    cardHolder TEXT,
+    bank TEXT,
+    note TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
     updatedAt TEXT NOT NULL
   );
 
@@ -105,6 +137,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(userId, id DESC);
   CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(userId, id DESC);
   CREATE INDEX IF NOT EXISTS idx_ach_user ON achievements(userId, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_log_admin ON admin_log(adminId, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_log_target ON admin_log(targetUserId, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_coinreq_user ON coin_requests(userId, id DESC);
 `);
 
 /* ------------------------------------------------------------------ */
@@ -158,6 +193,14 @@ function ensureColumn(table, column, definition) {
   if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 ensureColumn("earn_rules", "groupOrder", "INTEGER NOT NULL DEFAULT 0");
+// Обов'язкова реєстрація (нік + ID у клубі) та журнал адмінів з'явилися пізніше,
+// тому старі бази доганяємо ALTER'ами — дані гравців при цьому не втрачаються.
+ensureColumn("users", "nickname", "TEXT");
+ensureColumn("users", "lastName", "TEXT");
+ensureColumn("users", "registeredAt", "TEXT");
+ensureColumn("transactions", "adminId", "TEXT");
+ensureColumn("coin_requests", "cardAdminId", "TEXT");
+ensureColumn("coin_requests", "cardText", "TEXT");
 
 seedShopIfNeeded();
 seedEarnRulesIfNeeded();
@@ -192,11 +235,12 @@ function getUser(telegramId) {
   return row;
 }
 
-function touchUser(telegramId, { username, firstName } = {}) {
+function touchUser(telegramId, { username, firstName, lastName } = {}) {
   const user = getUser(telegramId);
-  db.prepare("UPDATE users SET username = ?, firstName = ? WHERE id = ?").run(
+  db.prepare("UPDATE users SET username = ?, firstName = ?, lastName = ? WHERE id = ?").run(
     username ?? user.username,
     firstName ?? user.firstName,
+    lastName ?? user.lastName,
     user.id
   );
   return getUser(telegramId);
@@ -206,6 +250,41 @@ function setPlayerId(telegramId, playerId) {
   getUser(telegramId);
   db.prepare("UPDATE users SET playerId = ? WHERE id = ?").run(playerId || null, String(telegramId));
   return getUser(telegramId);
+}
+
+// Реєстрація обов'язкова: без ніка і ClubID адмін не зможе зіставити заявку
+// в застосунку з реальним гравцем за столом, тому доступ до магазину закритий,
+// доки обидва поля не заповнені.
+function isRegistered(user) {
+  return !!(user && user.nickname && user.playerId && user.registeredAt);
+}
+
+// ClubID — це ключ до гравця в покерній кімнаті, тому один ID не може
+// належати двом Telegram-акаунтам: інакше нарахування підуть не тому.
+function playerIdTakenBy(playerId, exceptTelegramId) {
+  const row = db
+    .prepare("SELECT id FROM users WHERE playerId = ? COLLATE NOCASE AND id <> ?")
+    .get(String(playerId), String(exceptTelegramId));
+  return row ? row.id : null;
+}
+
+function registerUser(telegramId, { nickname, playerId }) {
+  const nick = String(nickname || "").trim().slice(0, 32);
+  const club = String(playerId || "").trim().slice(0, 40);
+  if (nick.length < 2) return { ok: false, error: "bad_nickname" };
+  if (club.length < 2) return { ok: false, error: "bad_player_id" };
+
+  const taken = playerIdTakenBy(club, telegramId);
+  if (taken) return { ok: false, error: "player_id_taken" };
+
+  const user = getUser(telegramId);
+  db.prepare("UPDATE users SET nickname = ?, playerId = ?, registeredAt = COALESCE(registeredAt, ?) WHERE id = ?").run(
+    nick,
+    club,
+    now(),
+    user.id
+  );
+  return { ok: true, user: getUser(telegramId) };
 }
 
 // Єдина точка зміни балансу: будь-який рух Prime Coin записується в
@@ -229,15 +308,40 @@ const applyBalance = db.transaction((telegramId, amount, reason, ref = {}) => {
     user.id
   );
   db.prepare(
-    "INSERT INTO transactions (userId, amount, reason, refType, refId, createdAt) VALUES (?, ?, ?, ?, ?, ?)"
-  ).run(user.id, delta, reason, ref.type || null, ref.id != null ? String(ref.id) : null, now());
+    "INSERT INTO transactions (userId, amount, reason, refType, refId, adminId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run(
+    user.id,
+    delta,
+    reason,
+    ref.type || null,
+    ref.id != null ? String(ref.id) : null,
+    ref.adminId != null ? String(ref.adminId) : null,
+    now()
+  );
 
   return { ok: true, user: getUser(telegramId) };
 });
 
+// «Встановити точний баланс» — окремий сценарій від «нарахувати/списати»:
+// адміну зручніше вписати підсумкове число, а в історію все одно лягає різниця,
+// щоб баланс і сума операцій ніколи не розходилися.
+function setBalanceTo(telegramId, target, reason, ref = {}) {
+  const user = getUser(telegramId);
+  const value = Math.max(0, Math.round(Number(target) || 0));
+  const delta = value - user.balance;
+  if (!delta) return { ok: true, user, delta: 0 };
+  return { ...applyBalance(user.id, delta, reason || `Баланс встановлено: ${value} PC`, ref), delta };
+}
+
 function getHistory(telegramId, limit = 100) {
   return db
-    .prepare("SELECT id, amount, reason, refType, refId, createdAt FROM transactions WHERE userId = ? ORDER BY id DESC LIMIT ?")
+    .prepare(
+      `SELECT t.id, t.amount, t.reason, t.refType, t.refId, t.adminId, t.createdAt,
+              a.nickname AS adminNickname, a.firstName AS adminFirstName, a.username AS adminUsername
+         FROM transactions t
+         LEFT JOIN users a ON a.id = t.adminId
+        WHERE t.userId = ? ORDER BY t.id DESC LIMIT ?`
+    )
     .all(String(telegramId), limit);
 }
 
@@ -251,7 +355,11 @@ function getProfile(telegramId) {
     id: user.id,
     username: user.username,
     firstName: user.firstName,
+    lastName: user.lastName,
+    nickname: user.nickname,
     playerId: user.playerId,
+    registered: isRegistered(user),
+    registeredAt: user.registeredAt,
     balance: user.balance,
     totalEarned: user.totalEarned,
     totalSpent: user.totalSpent,
@@ -435,26 +543,31 @@ function getUserOrders(telegramId, limit = 50) {
 
 function listOrders({ status } = {}) {
   const sql = status
-    ? "SELECT o.*, u.username, u.firstName, u.playerId FROM orders o LEFT JOIN users u ON u.id = o.userId WHERE o.status = ? ORDER BY o.id DESC LIMIT 300"
-    : "SELECT o.*, u.username, u.firstName, u.playerId FROM orders o LEFT JOIN users u ON u.id = o.userId ORDER BY o.id DESC LIMIT 300";
+    ? "SELECT o.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId FROM orders o LEFT JOIN users u ON u.id = o.userId WHERE o.status = ? ORDER BY o.id DESC LIMIT 300"
+    : "SELECT o.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId FROM orders o LEFT JOIN users u ON u.id = o.userId ORDER BY o.id DESC LIMIT 300";
   return status ? db.prepare(sql).all(status) : db.prepare(sql).all();
 }
 
 // Скасування замовлення повертає Prime Coin назад — окремим рядком в історії,
 // щоб гравець бачив і списання, і повернення.
-const setOrderStatus = db.transaction((orderId, status) => {
+const setOrderStatus = db.transaction((orderId, status, adminId = null) => {
   const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(Number(orderId));
   if (!order) return { ok: false, error: "unknown_order" };
   if (order.status === status) return { ok: true, order };
   if (!["pending", "done", "canceled"].includes(status)) return { ok: false, error: "bad_status" };
 
   if (status === "canceled" && order.status !== "canceled") {
-    applyBalance(order.userId, order.price, `Повернення: ${order.itemTitle}`, { type: "order-refund", id: order.id, counter: "refund" });
+    applyBalance(order.userId, order.price, `Повернення: ${order.itemTitle}`, {
+      type: "order-refund",
+      id: order.id,
+      counter: "refund",
+      adminId,
+    });
   }
   if (order.status === "canceled" && status !== "canceled") {
     const user = getUser(order.userId);
     if (user.balance < order.price) return { ok: false, error: "insufficient_funds" };
-    applyBalance(order.userId, -order.price, `Повторне списання: ${order.itemTitle}`, { type: "order", id: order.id });
+    applyBalance(order.userId, -order.price, `Повторне списання: ${order.itemTitle}`, { type: "order", id: order.id, adminId });
   }
 
   db.prepare("UPDATE orders SET status = ?, updatedAt = ? WHERE id = ?").run(status, now(), order.id);
@@ -477,22 +590,42 @@ function createCoinRequest(telegramId, amount) {
 
 function listCoinRequests({ status } = {}) {
   const sql = status
-    ? "SELECT c.*, u.username, u.firstName, u.playerId FROM coin_requests c LEFT JOIN users u ON u.id = c.userId WHERE c.status = ? ORDER BY c.id DESC LIMIT 300"
-    : "SELECT c.*, u.username, u.firstName, u.playerId FROM coin_requests c LEFT JOIN users u ON u.id = c.userId ORDER BY c.id DESC LIMIT 300";
+    ? "SELECT c.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId FROM coin_requests c LEFT JOIN users u ON u.id = c.userId WHERE c.status = ? ORDER BY c.id DESC LIMIT 300"
+    : "SELECT c.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId FROM coin_requests c LEFT JOIN users u ON u.id = c.userId ORDER BY c.id DESC LIMIT 300";
   return status ? db.prepare(sql).all(status) : db.prepare(sql).all();
 }
 
-const resolveCoinRequest = db.transaction((requestId, status) => {
+const resolveCoinRequest = db.transaction((requestId, status, adminId = null) => {
   const req = db.prepare("SELECT * FROM coin_requests WHERE id = ?").get(Number(requestId));
   if (!req) return { ok: false, error: "unknown_request" };
   if (req.status !== "pending") return { ok: false, error: "already_resolved" };
 
   db.prepare("UPDATE coin_requests SET status = ?, updatedAt = ? WHERE id = ?").run(status, now(), req.id);
   if (status === "approved") {
-    applyBalance(req.userId, req.amount, "Купівля Prime Coin", { type: "coin-request", id: req.id });
+    applyBalance(req.userId, req.amount, "Купівля Prime Coin", { type: "coin-request", id: req.id, adminId });
   }
   return { ok: true, request: db.prepare("SELECT * FROM coin_requests WHERE id = ?").get(req.id) };
 });
+
+function getUserCoinRequests(telegramId, limit = 20) {
+  return db.prepare("SELECT * FROM coin_requests WHERE userId = ? ORDER BY id DESC LIMIT ?").all(String(telegramId), limit);
+}
+
+// Реквізити прикріплюються до конкретної заявки: гравець бачить саме ту картку,
+// яку йому надіслав адмін, а не «якусь картку клубу».
+function attachCardToRequest(requestId, adminId, cardText) {
+  db.prepare("UPDATE coin_requests SET cardAdminId = ?, cardText = ?, updatedAt = ? WHERE id = ?").run(
+    String(adminId),
+    String(cardText),
+    now(),
+    Number(requestId)
+  );
+  return db.prepare("SELECT * FROM coin_requests WHERE id = ?").get(Number(requestId));
+}
+
+function getCoinRequest(id) {
+  return db.prepare("SELECT * FROM coin_requests WHERE id = ?").get(Number(id));
+}
 
 /* ------------------------------------------------------------------ */
 /* Достижения                                                          */
@@ -516,12 +649,12 @@ function getUserAchievements(telegramId, limit = 50) {
 
 function listAchievements({ status } = {}) {
   const sql = status
-    ? "SELECT a.*, u.username, u.firstName, u.playerId FROM achievements a LEFT JOIN users u ON u.id = a.userId WHERE a.status = ? ORDER BY a.id DESC LIMIT 200"
-    : "SELECT a.*, u.username, u.firstName, u.playerId FROM achievements a LEFT JOIN users u ON u.id = a.userId ORDER BY a.id DESC LIMIT 200";
+    ? "SELECT a.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId FROM achievements a LEFT JOIN users u ON u.id = a.userId WHERE a.status = ? ORDER BY a.id DESC LIMIT 200"
+    : "SELECT a.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId FROM achievements a LEFT JOIN users u ON u.id = a.userId ORDER BY a.id DESC LIMIT 200";
   return status ? db.prepare(sql).all(status) : db.prepare(sql).all();
 }
 
-const resolveAchievement = db.transaction((id, { status, amount, title }) => {
+const resolveAchievement = db.transaction((id, { status, amount, title, adminId = null }) => {
   const row = db.prepare("SELECT * FROM achievements WHERE id = ?").get(Number(id));
   if (!row) return { ok: false, error: "unknown_achievement" };
   if (row.status !== "pending") return { ok: false, error: "already_resolved" };
@@ -529,7 +662,7 @@ const resolveAchievement = db.transaction((id, { status, amount, title }) => {
   const awarded = status === "approved" ? Math.max(0, Math.round(Number(amount) || 0)) : 0;
   db.prepare("UPDATE achievements SET status = ?, awarded = ?, updatedAt = ? WHERE id = ?").run(status, awarded, now(), row.id);
   if (awarded > 0) {
-    applyBalance(row.userId, awarded, title || "Досягнення підтверджено", { type: "achievement", id: row.id });
+    applyBalance(row.userId, awarded, title || "Досягнення підтверджено", { type: "achievement", id: row.id, adminId });
   }
   return { ok: true, achievement: db.prepare("SELECT * FROM achievements WHERE id = ?").get(row.id), awarded };
 });
@@ -595,7 +728,7 @@ function deleteEarnRule(id) {
 /* ------------------------------------------------------------------ */
 /* Автонарахування за рейк і депозит                                   */
 /* ------------------------------------------------------------------ */
-function accrue(telegramId, type, baseAmount) {
+function accrue(telegramId, type, baseAmount, adminId = null) {
   const settings = getSettings();
   const percent = Number(type === "rake" ? settings.rake_percent : settings.deposit_percent) || 0;
   const base = Math.max(0, Number(baseAmount) || 0);
@@ -603,7 +736,7 @@ function accrue(telegramId, type, baseAmount) {
   if (coins <= 0) return { ok: false, error: "zero_amount" };
 
   const label = type === "rake" ? `За рейк (${percent}% від ${base} грн)` : `За депозит (${percent}% від ${base} грн)`;
-  const result = applyBalance(telegramId, coins, label, { type: `accrual-${type}` });
+  const result = applyBalance(telegramId, coins, label, { type: `accrual-${type}`, adminId });
   return { ok: result.ok, coins, percent, base, user: result.user };
 }
 
@@ -622,13 +755,120 @@ function getStats() {
   };
 }
 
-function findUsers(query, limit = 20) {
+function findUsers(query, limit = 30) {
   const q = `%${String(query || "").trim()}%`;
   return db
     .prepare(
-      "SELECT id, username, firstName, playerId, balance FROM users WHERE id LIKE ? OR username LIKE ? OR firstName LIKE ? OR playerId LIKE ? ORDER BY balance DESC LIMIT ?"
+      `SELECT id, username, firstName, lastName, nickname, playerId, registeredAt, balance, totalEarned, totalSpent, createdAt
+         FROM users
+        WHERE id LIKE ? OR username LIKE ? OR firstName LIKE ? OR nickname LIKE ? OR playerId LIKE ?
+        ORDER BY balance DESC LIMIT ?`
     )
-    .all(q, q, q, q, limit);
+    .all(q, q, q, q, q, limit);
+}
+
+/* ------------------------------------------------------------------ */
+/* Журнал дій адміністраторів                                          */
+/* ------------------------------------------------------------------ */
+// Один запис = одна дія адміна. Пишемо і суму, і текстовий опис: суму зручно
+// підсумовувати, опис — читати, не звіряючись із кодом дії.
+function logAdmin({ adminId, adminName, action, targetUserId, amount, details }) {
+  if (!adminId) return null;
+  const info = db.prepare(`
+    INSERT INTO admin_log (adminId, adminName, action, targetUserId, amount, details, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    String(adminId),
+    adminName || null,
+    String(action),
+    targetUserId != null ? String(targetUserId) : null,
+    amount != null ? Math.round(Number(amount)) : null,
+    details || null,
+    now()
+  );
+  return info.lastInsertRowid;
+}
+
+function listAdminLog({ adminId, targetUserId, action, q, limit = 200 } = {}) {
+  const where = [];
+  const args = [];
+  if (adminId) {
+    where.push("l.adminId = ?");
+    args.push(String(adminId));
+  }
+  if (targetUserId) {
+    where.push("l.targetUserId = ?");
+    args.push(String(targetUserId));
+  }
+  if (action) {
+    where.push("l.action = ?");
+    args.push(String(action));
+  }
+  if (q && String(q).trim()) {
+    const like = `%${String(q).trim()}%`;
+    where.push("(l.adminName LIKE ? OR l.details LIKE ? OR u.nickname LIKE ? OR u.username LIKE ? OR u.playerId LIKE ? OR l.targetUserId LIKE ?)");
+    args.push(like, like, like, like, like, like);
+  }
+
+  const sql = `
+    SELECT l.*, u.username, u.firstName, u.lastName, u.nickname, u.playerId
+      FROM admin_log l
+      LEFT JOIN users u ON u.id = l.targetUserId
+      ${where.length ? "WHERE " + where.join(" AND ") : ""}
+     ORDER BY l.id DESC LIMIT ?`;
+  return db.prepare(sql).all(...args, Math.min(500, Number(limit) || 200));
+}
+
+// Зведення «хто скільки видав» — для власника клубу це головна цифра журналу.
+function getAdminTotals() {
+  return db
+    .prepare(
+      `SELECT adminId, MAX(adminName) adminName, COUNT(*) actions,
+              COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) granted,
+              COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0) taken
+         FROM admin_log GROUP BY adminId ORDER BY actions DESC`
+    )
+    .all();
+}
+
+/* ------------------------------------------------------------------ */
+/* Реквізити адміністраторів                                           */
+/* ------------------------------------------------------------------ */
+function getAdminCard(adminId) {
+  return db.prepare("SELECT * FROM admin_cards WHERE adminId = ?").get(String(adminId)) || null;
+}
+
+function saveAdminCard(adminId, data) {
+  const existing = getAdminCard(adminId);
+  const next = {
+    adminId: String(adminId),
+    adminName: data.adminName ?? existing?.adminName ?? null,
+    cardNumber: data.cardNumber !== undefined ? String(data.cardNumber || "").trim().slice(0, 40) : existing?.cardNumber || null,
+    cardHolder: data.cardHolder !== undefined ? String(data.cardHolder || "").trim().slice(0, 80) : existing?.cardHolder || null,
+    bank: data.bank !== undefined ? String(data.bank || "").trim().slice(0, 60) : existing?.bank || null,
+    note: data.note !== undefined ? String(data.note || "").trim().slice(0, 300) : existing?.note || null,
+    active: data.active !== undefined ? (data.active ? 1 : 0) : existing?.active ?? 1,
+    updatedAt: now(),
+  };
+  db.prepare(`
+    INSERT INTO admin_cards (adminId, adminName, cardNumber, cardHolder, bank, note, active, updatedAt)
+    VALUES (@adminId, @adminName, @cardNumber, @cardHolder, @bank, @note, @active, @updatedAt)
+    ON CONFLICT(adminId) DO UPDATE SET adminName=excluded.adminName, cardNumber=excluded.cardNumber,
+      cardHolder=excluded.cardHolder, bank=excluded.bank, note=excluded.note,
+      active=excluded.active, updatedAt=excluded.updatedAt
+  `).run(next);
+  return getAdminCard(adminId);
+}
+
+function listAdminCards({ onlyActive = false } = {}) {
+  const sql = onlyActive
+    ? "SELECT * FROM admin_cards WHERE active = 1 AND cardNumber IS NOT NULL AND cardNumber <> '' ORDER BY adminName"
+    : "SELECT * FROM admin_cards ORDER BY adminName";
+  return db.prepare(sql).all();
+}
+
+function deleteAdminCard(adminId) {
+  return db.prepare("DELETE FROM admin_cards WHERE adminId = ?").run(String(adminId)).changes > 0;
 }
 
 module.exports = {
@@ -637,7 +877,11 @@ module.exports = {
   getUser,
   touchUser,
   setPlayerId,
+  isRegistered,
+  registerUser,
+  playerIdTakenBy,
   applyBalance,
+  setBalanceTo,
   getHistory,
   getProfile,
   getShopItems,
@@ -651,6 +895,9 @@ module.exports = {
   setOrderStatus,
   createCoinRequest,
   listCoinRequests,
+  getUserCoinRequests,
+  getCoinRequest,
+  attachCardToRequest,
   resolveCoinRequest,
   createAchievement,
   getUserAchievements,
@@ -664,4 +911,11 @@ module.exports = {
   accrue,
   getStats,
   findUsers,
+  logAdmin,
+  listAdminLog,
+  getAdminTotals,
+  getAdminCard,
+  saveAdminCard,
+  listAdminCards,
+  deleteAdminCard,
 };

@@ -67,3 +67,15 @@
 
 .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
 .toolbar .btn { width: auto; flex: 1; padding: 11px; font-size: 13px; }
+
+/* Картка гравця в списках: нік і ClubID — головне, контакт — поруч. */
+.who { margin-top: 4px; }
+.who-main { font-size: 12.5px; line-height: 1.55; }
+.who-main code { color: var(--gold-light); }
+.who-sub { font-size: 11px; color: var(--muted); line-height: 1.55; margin-top: 2px; }
+.who-sub code { color: var(--gold-light); font-size: 10.5px; }
+.who-sub a, .rec a { color: var(--gold-light); text-decoration: none; border-bottom: 1px dashed var(--line); }
+
+/* Журнал: рядки довші за звичайні, тому даємо тексту дихати. */
+.panel .list .line { align-items: flex-start; }
+.panel .list .line .line-sub { white-space: normal; }

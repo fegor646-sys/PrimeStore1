@@ -13,6 +13,7 @@ const state = {
   history: [],
   settings: {},
   categories: [],
+  coinRequests: [],
   isAdmin: false,
   loading: true,
 };
@@ -87,6 +88,10 @@ const ERRORS = {
   amount_too_small: "Сума менша за мінімальну",
   bad_amount: "Вкажіть коректну кількість",
   invalid_init_data: "Відкрийте застосунок через Telegram",
+  not_registered: "Спочатку завершіть реєстрацію",
+  bad_nickname: "Нік має містити щонайменше 2 символи",
+  bad_player_id: "Вкажіть коректний ClubID",
+  player_id_taken: "Цей ClubID уже прив'язаний до іншого акаунта. Перевірте номер або зверніться до адміністратора",
 };
 
 function showError(err) {
@@ -134,6 +139,68 @@ function priceBlock(item) {
   const prefix = item.kind === "variant" || item.kind === "amount" ? '<span class="prefix">ВІД</span>' : "";
   const old = item.onSale ? `<span class="old">${fmt(item.basePrice)}</span>` : "";
   return `<div class="tile-price">${prefix}${old}${fmt(item.price)} <i class="pc-badge">PC</i></div>`;
+}
+
+/* ---------------- екран: обов'язкова реєстрація ---------------- */
+// Поки нік і ClubID не заповнені, магазин не показуємо взагалі: без цих двох
+// полів адміністратор не зможе зіставити замовлення в застосунку з людиною
+// за столом. Тому це не «поле в профілі», а вхідні двері застосунку.
+function renderRegistration() {
+  const p = state.profile || {};
+  const tgName = [p.firstName, p.lastName].filter(Boolean).join(" ");
+
+  screen.innerHTML = `
+    <div class="card balance-card" style="justify-content:center;margin-bottom:16px">
+      <img class="coin" src="assets/coin.png" alt="Prime Coin" />
+      <div>
+        <div class="balance-label">ЛАСКАВО ПРОСИМО</div>
+        <div class="balance-value" style="font-size:22px">PRIME STORE</div>
+        <div class="balance-unit">${esc(state.settings.club_name || "PRIME POKER CLUB")}</div>
+      </div>
+    </div>
+
+    <div class="section-title"><span class="rhomb">◆</span>Реєстрація<span class="rhomb">◆</span></div>
+    <div class="card" style="padding:14px 16px;margin-bottom:14px">
+      <p class="small" style="line-height:1.6;margin:0">
+        Щоб користуватися магазином, вкажіть ваш <b>нік</b> та <b>ClubID</b>.
+        Ці дані бачить адміністратор — саме за ними він знаходить вас у клубі,
+        нараховує Prime Coin і видає замовлення.
+      </p>
+    </div>
+
+    <label class="field"><span>Ваш нік у клубі</span>
+      <input id="reg-nick" maxlength="32" placeholder="Наприклад: PrimeShark" value="${esc(p.nickname || "")}" /></label>
+    <label class="field"><span>ClubID (ваш ігровий ID)</span>
+      <input id="reg-club" maxlength="40" placeholder="Наприклад: 1234567" value="${esc(p.playerId || "")}" /></label>
+
+    <div class="card" style="padding:12px 16px;margin:4px 0 14px">
+      <div class="small muted" style="line-height:1.6">
+        Telegram-акаунт: <b>${esc(tgName || "—")}</b>${p.username ? ` · @${esc(p.username)}` : ""}<br/>
+        Прив'язується автоматично — адміністратор зможе написати вам напряму.
+      </div>
+    </div>
+
+    <button class="btn" id="reg-save">Зареєструватися</button>
+    <p class="hint" style="text-align:center;margin-top:10px">Дані можна змінити пізніше у профілі.</p>`;
+
+  screen.querySelector("#reg-save").onclick = async (e) => {
+    const nickname = screen.querySelector("#reg-nick").value.trim();
+    const playerId = screen.querySelector("#reg-club").value.trim();
+    if (nickname.length < 2) return toast("Вкажіть нік (від 2 символів)", "bad");
+    if (playerId.length < 2) return toast("Вкажіть ваш ClubID", "bad");
+
+    e.target.disabled = true;
+    try {
+      const data = await api("/api/register", { method: "POST", body: { nickname, playerId } });
+      state.profile = data.profile;
+      toast("Реєстрацію завершено", "good");
+      state.tab = "home";
+      render();
+    } catch (err) {
+      e.target.disabled = false;
+      showError(err);
+    }
+  };
 }
 
 /* ---------------- екран: головна ---------------- */
@@ -317,10 +384,49 @@ function earnInfoBlock() {
     </div>`;
 }
 
+// Заявки на купівлю Prime Coin: щойно адмін надішле свої реквізити, вони
+// з'являються тут разом із сумою — гравцю не треба шукати їх у переписці.
+function coinRequestsBlock() {
+  const list = (state.coinRequests || []).filter((r) => r.status === "pending" || r.cardText);
+  if (!list.length) return "";
+  const STATUS = {
+    pending: { label: "Очікує оплати", icon: "🟡" },
+    approved: { label: "Оплачено", icon: "🟢" },
+    rejected: { label: "Відхилено", icon: "🔴" },
+  };
+  return `
+    <div class="section-title"><span class="rhomb">◆</span>Заявки на купівлю Prime Coin<span class="rhomb">◆</span></div>
+    <div class="list">
+      ${list
+        .map((r) => {
+          const st = STATUS[r.status] || STATUS.pending;
+          return `<div class="line" style="display:block">
+            <div class="spread">
+              <div class="line-main">
+                <div class="line-title">Заявка #${r.id} · ${fmt(r.amount)} PC</div>
+                <div class="line-sub">${fmtDateTime(r.createdAt)} · ${st.icon} ${st.label}</div>
+              </div>
+              <span class="amount">${fmt(r.payAmount)} грн</span>
+            </div>
+            ${
+              r.cardText
+                ? `<div class="card" style="padding:10px 12px;margin-top:10px">
+                     <div class="small" style="white-space:pre-line;line-height:1.6">${esc(r.cardText)}</div>
+                     <button class="btn ghost" style="margin-top:8px" data-copy="${esc(r.cardText)}">Скопіювати реквізити</button>
+                   </div>`
+                : '<div class="small muted" style="margin-top:8px">Очікуйте — адміністратор надішле реквізити для оплати.</div>'
+            }
+          </div>`;
+        })
+        .join("")}
+    </div>`;
+}
+
 function renderBalance() {
   const p = state.profile || {};
   screen.innerHTML = `
     ${balanceBlock()}
+    ${coinRequestsBlock()}
     ${earnInfoBlock()}
     <button class="btn" id="sendAchievement">Відправити досягнення</button>
     <div class="section-title"><span class="rhomb">◆</span>Мої заявки<span class="rhomb">◆</span></div>
@@ -343,6 +449,17 @@ function renderBalance() {
     }`;
 
   screen.querySelector("#sendAchievement").onclick = openAchievementForm;
+
+  screen.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(btn.dataset.copy);
+        toast("Реквізити скопійовано", "good");
+      } catch (e) {
+        toast("Скопіюйте вручну", "bad");
+      }
+    };
+  });
 }
 
 /* ---------------- купівля Prime Coin ---------------- */
@@ -379,9 +496,12 @@ function openBuyCoins() {
   sheet.querySelector("#send").onclick = async (e) => {
     e.target.disabled = true;
     try {
-      await api("/api/coins/request", { method: "POST", body: { amount: Number(input.value) } });
+      const data = await api("/api/coins/request", { method: "POST", body: { amount: Number(input.value) } });
+      state.coinRequests = data.coinRequests || state.coinRequests;
       closeSheet();
       toast("Заявку відправлено адміністратору", "good");
+      state.tab = "balance";
+      render();
     } catch (err) {
       e.target.disabled = false;
       showError(err);
@@ -547,25 +667,41 @@ function renderProfile() {
     </div>
     <div class="line" style="margin-top:8px">
       <div class="line-main">
-        <div class="line-title">ID у клубі</div>
-        <div class="line-sub">${p.playerId ? esc(p.playerId) : "не вказано — натисніть, щоб додати"}</div>
+        <div class="line-title">Нік у клубі</div>
+        <div class="line-sub">${esc(p.nickname || "не вказано")}</div>
+      </div>
+    </div>
+    <div class="line" style="margin-top:8px">
+      <div class="line-main">
+        <div class="line-title">ClubID</div>
+        <div class="line-sub">${esc(p.playerId || "не вказано")}</div>
       </div>
       <button class="btn ghost" style="width:auto;padding:8px 14px" id="editId">Змінити</button>
+    </div>
+    <div class="line" style="margin-top:8px">
+      <div class="line-main">
+        <div class="line-title">Telegram</div>
+        <div class="line-sub">${p.username ? "@" + esc(p.username) : esc([p.firstName, p.lastName].filter(Boolean).join(" ") || "—")} · ID ${esc(p.id)}</div>
+      </div>
     </div>
     ${state.isAdmin ? '<a class="btn secondary" style="display:block;text-align:center;text-decoration:none;margin-top:14px" href="admin.html">Адмін-панель</a>' : ""}
   `;
 
   screen.querySelector("#editId").onclick = () => {
     const sheet = openSheet(`
-      <h3>ID у клубі</h3>
-      <p class="sheet-sub">Вкажіть ваш ігровий ID — адміністратор бачитиме, кому видавати замовлення та нараховувати Prime Coin.</p>
-      <label class="field"><span>Ваш ID</span><input id="pid" value="${esc(state.profile.playerId || "")}" maxlength="40" /></label>
+      <h3>Мої дані в клубі</h3>
+      <p class="sheet-sub">За ніком і ClubID адміністратор знаходить вас у клубі: видає замовлення та нараховує Prime Coin.</p>
+      <label class="field"><span>Нік у клубі</span><input id="nick" value="${esc(state.profile.nickname || "")}" maxlength="32" /></label>
+      <label class="field"><span>ClubID</span><input id="pid" value="${esc(state.profile.playerId || "")}" maxlength="40" /></label>
       <button class="btn" id="save">Зберегти</button>
     `);
     sheet.querySelector("#save").onclick = async (e) => {
       e.target.disabled = true;
       try {
-        const data = await api("/api/player-id", { method: "POST", body: { playerId: sheet.querySelector("#pid").value } });
+        const data = await api("/api/register", {
+          method: "POST",
+          body: { nickname: sheet.querySelector("#nick").value, playerId: sheet.querySelector("#pid").value },
+        });
         state.profile = data.profile;
         closeSheet();
         toast("Збережено", "good");
@@ -610,6 +746,15 @@ function render() {
     screen.innerHTML = '<div class="loader">ЗАВАНТАЖЕННЯ…</div>';
     return;
   }
+
+  // Незареєстрованому не показуємо ні вкладки, ні магазин — лише форму.
+  if (state.profile && !state.profile.registered) {
+    renderRegistration();
+    $("#tabbar").innerHTML = "";
+    $("#bellDot").hidden = true;
+    return;
+  }
+
   ({
     home: renderHome,
     balance: renderBalance,
