@@ -327,6 +327,26 @@ app.post("/api/admin/achievements/:id/resolve", requireAdmin, (req, res) => {
   res.json({ success: true, achievement: result.achievement });
 });
 
+// Уся вкладка «Отримання» одним запитом: розділи з рядками (разом із прихованими).
+app.get("/api/admin/earn", requireAdmin, (req, res) => {
+  res.json({ success: true, groups: db.getEarnGroups({ onlyActive: false }), settings: db.getSettings() });
+});
+
+app.post("/api/admin/earn-groups", requireAdmin, (req, res) => {
+  if (!String(req.body.title || "").trim()) return res.status(400).json({ success: false, error: "bad_title" });
+  res.json({ success: true, group: db.createEarnGroup(req.body) });
+});
+
+app.put("/api/admin/earn-groups/:id", requireAdmin, (req, res) => {
+  const group = db.updateEarnGroup(req.params.id, req.body);
+  if (!group) return res.status(404).json({ success: false, error: "unknown_group" });
+  res.json({ success: true, group });
+});
+
+app.delete("/api/admin/earn-groups/:id", requireAdmin, (req, res) => {
+  res.json({ success: db.deleteEarnGroup(req.params.id) });
+});
+
 app.get("/api/admin/earn-rules", requireAdmin, (req, res) => {
   res.json({ success: true, rules: db.getEarnRules({ onlyActive: false }) });
 });

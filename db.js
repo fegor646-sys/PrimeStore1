@@ -2,7 +2,7 @@ const path = require("path");
 const Database = require("better-sqlite3");
 
 const { SHOP_SEED } = require("./catalog");
-const { EARN_SEED, DEFAULT_SETTINGS } = require("./rewards");
+const { EARN_SEED, EARN_GROUP_SEED, DEFAULT_SETTINGS } = require("./rewards");
 
 const db = new Database(path.join(__dirname, "db.sqlite"));
 db.pragma("journal_mode = WAL");
@@ -40,6 +40,15 @@ db.exec(`
     active INTEGER NOT NULL DEFAULT 1,
     sortOrder INTEGER NOT NULL DEFAULT 0,
     createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS earn_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    groupId TEXT UNIQUE NOT NULL,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
+    sortOrder INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS earn_rules (
@@ -175,11 +184,51 @@ function seedShopIfNeeded() {
 function seedEarnRulesIfNeeded() {
   if (db.prepare("SELECT COUNT(*) c FROM earn_rules").get().c > 0) return;
   const insert = db.prepare(`
-    INSERT INTO earn_rules (code, groupId, groupTitle, groupOrder, title, amount, active, sortOrder)
-    VALUES (@code, @groupId, @groupTitle, @groupOrder, @title, @amount, 1, @sortOrder)
+    INSERT INTO earn_rules (code, groupId, groupTitle, groupOrder, title, amount, valueText, active, sortOrder)
+    VALUES (@code, @groupId, @groupTitle, @groupOrder, @title, @amount, @valueText, 1, @sortOrder)
   `);
-  db.transaction((rows) => rows.forEach((r) => insert.run({ groupOrder: 0, ...r })))(EARN_SEED);
+  db.transaction((rows) => rows.forEach((r) => insert.run({ groupOrder: 0, valueText: "", ...r })))(EARN_SEED);
   console.log(`[db] Завантажено правил нарахування: ${EARN_SEED.length}`);
+}
+
+// Екран «Отримати Prime Coin» раніше був захардкоджений у фронтенді.
+// Тут одноразово переносимо його вміст у базу, щоб усе редагувалося з адмінки.
+// Прапорець у settings гарантує, що правки адміна не затруться при перезапуску.
+function migrateEarnScreenOnce() {
+  if (db.prepare("SELECT value FROM settings WHERE key = 'earn_screen_v2'").get()) return;
+
+  const insertGroup = db.prepare(
+    "INSERT OR IGNORE INTO earn_groups (groupId, title, note, active, sortOrder) VALUES (?, ?, ?, 1, ?)"
+  );
+  const insertRule = db.prepare(`
+    INSERT OR IGNORE INTO earn_rules (code, groupId, groupTitle, groupOrder, title, amount, valueText, active, sortOrder)
+    VALUES (@code, @groupId, @groupTitle, @groupOrder, @title, @amount, @valueText, 1, @sortOrder)
+  `);
+
+  db.transaction(() => {
+    // 1. Розділи зі сіду.
+    for (const g of EARN_GROUP_SEED) insertGroup.run(g.groupId, g.title, g.note || "", g.sortOrder || 0);
+
+    // 2. Старі рядки про автонарахування жили в розділі "auto" — розводимо їх
+    //    по окремих розділах «рейк» і «депозит».
+    db.prepare("UPDATE earn_rules SET groupId = 'rake', groupTitle = ?, groupOrder = 1, valueText = '➡️ 50 PC' WHERE code = 'auto-rake'")
+      .run(EARN_GROUP_SEED[0].title);
+    db.prepare("UPDATE earn_rules SET groupId = 'deposit', groupTitle = ?, groupOrder = 2, valueText = '➡️ 50 PC' WHERE code = 'auto-deposit'")
+      .run(EARN_GROUP_SEED[1].title);
+    db.prepare("UPDATE earn_rules SET title = 'Рейк за тиждень — 1 000 грн' WHERE code = 'auto-rake'").run();
+    db.prepare("UPDATE earn_rules SET title = 'Депозит — 1 000 грн' WHERE code = 'auto-deposit'").run();
+
+    // 3. Нові рядки сіду (акції тощо) — тільки ті, яких ще немає.
+    for (const r of EARN_SEED) insertRule.run({ groupOrder: 0, valueText: "", ...r });
+
+    // 4. Розділи, які лишилися від старих баз і яких немає у сіді.
+    for (const row of db.prepare("SELECT DISTINCT groupId, groupTitle, groupOrder FROM earn_rules").all()) {
+      insertGroup.run(row.groupId, row.groupTitle, "", row.groupOrder || 90);
+    }
+
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('earn_screen_v2', '1')").run();
+  })();
+  console.log("[db] Екран «Отримання» перенесено в базу");
 }
 
 function seedSettingsIfNeeded() {
@@ -193,6 +242,7 @@ function ensureColumn(table, column, definition) {
   if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 ensureColumn("earn_rules", "groupOrder", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("earn_rules", "valueText", "TEXT NOT NULL DEFAULT ''");
 // Обов'язкова реєстрація (нік + ID у клубі) та журнал адмінів з'явилися пізніше,
 // тому старі бази доганяємо ALTER'ами — дані гравців при цьому не втрачаються.
 ensureColumn("users", "nickname", "TEXT");
@@ -205,6 +255,7 @@ ensureColumn("coin_requests", "cardText", "TEXT");
 seedShopIfNeeded();
 seedEarnRulesIfNeeded();
 seedSettingsIfNeeded();
+migrateEarnScreenOnce();
 
 /* ------------------------------------------------------------------ */
 /* Налаштування                                                        */
@@ -672,35 +723,100 @@ const resolveAchievement = db.transaction((id, { status, amount, title, adminId 
 /* ------------------------------------------------------------------ */
 function getEarnRules({ onlyActive = true } = {}) {
   const sql = onlyActive
-    ? "SELECT * FROM earn_rules WHERE active = 1 ORDER BY groupOrder ASC, groupTitle ASC, sortOrder ASC"
-    : "SELECT * FROM earn_rules ORDER BY groupOrder ASC, groupTitle ASC, sortOrder ASC";
+    ? "SELECT * FROM earn_rules WHERE active = 1 ORDER BY groupOrder ASC, sortOrder ASC"
+    : "SELECT * FROM earn_rules ORDER BY groupOrder ASC, sortOrder ASC";
   return db.prepare(sql).all().map((r) => ({ ...r, active: !!r.active }));
 }
 
-function getEarnGroups() {
-  const groups = [];
-  const byId = {};
-  for (const rule of getEarnRules({ onlyActive: true })) {
-    if (!byId[rule.groupId]) {
-      byId[rule.groupId] = { id: rule.groupId, title: rule.groupTitle, items: [] };
-      groups.push(byId[rule.groupId]);
-    }
-    byId[rule.groupId].items.push({ id: rule.id, code: rule.code, title: rule.title, amount: rule.amount });
-  }
-  return groups;
+function getEarnGroupRows({ onlyActive = true } = {}) {
+  const sql = onlyActive
+    ? "SELECT * FROM earn_groups WHERE active = 1 ORDER BY sortOrder ASC, id ASC"
+    : "SELECT * FROM earn_groups ORDER BY sortOrder ASC, id ASC";
+  return db.prepare(sql).all().map((g) => ({ ...g, active: !!g.active }));
+}
+
+// Те, що бачить гравець: розділ + його рядки, у заданому адміном порядку.
+// Розділ без рядків теж показуємо — у нього може бути лише текст.
+function getEarnGroups({ onlyActive = true } = {}) {
+  const rules = getEarnRules({ onlyActive });
+  return getEarnGroupRows({ onlyActive }).map((g) => ({
+    id: g.id,
+    groupId: g.groupId,
+    title: g.title,
+    note: g.note || "",
+    active: g.active,
+    sortOrder: g.sortOrder,
+    items: rules
+      .filter((r) => r.groupId === g.groupId)
+      .map((r) => ({
+        id: r.id,
+        code: r.code,
+        title: r.title,
+        amount: r.amount,
+        valueText: r.valueText || "",
+        active: r.active,
+        sortOrder: r.sortOrder,
+      })),
+  }));
+}
+
+function createEarnGroup(data) {
+  const groupId =
+    String(data.groupId || data.title || "group")
+      .toLowerCase()
+      .replace(/[^a-zа-яїієґ0-9]+/gi, "-")
+      .replace(/^-|-$/g, "") + "-" + Date.now().toString(36).slice(-4);
+  const info = db.prepare(
+    "INSERT INTO earn_groups (groupId, title, note, active, sortOrder) VALUES (?, ?, ?, ?, ?)"
+  ).run(groupId, String(data.title || "Новий розділ"), String(data.note || ""), data.active === false ? 0 : 1, Number(data.sortOrder) || 0);
+  return db.prepare("SELECT * FROM earn_groups WHERE id = ?").get(info.lastInsertRowid);
+}
+
+function updateEarnGroup(id, data) {
+  const row = db.prepare("SELECT * FROM earn_groups WHERE id = ?").get(Number(id));
+  if (!row) return null;
+  const title = data.title !== undefined ? String(data.title) : row.title;
+  db.prepare("UPDATE earn_groups SET title = ?, note = ?, active = ?, sortOrder = ? WHERE id = ?").run(
+    title,
+    data.note !== undefined ? String(data.note) : row.note,
+    data.active !== undefined ? (data.active ? 1 : 0) : row.active,
+    data.sortOrder !== undefined ? Number(data.sortOrder) : row.sortOrder,
+    row.id
+  );
+  // Тримаємо назву розділу в рядках синхронною — вона показується в списку правил.
+  db.prepare("UPDATE earn_rules SET groupTitle = ?, groupOrder = ? WHERE groupId = ?").run(
+    title,
+    data.sortOrder !== undefined ? Number(data.sortOrder) : row.sortOrder,
+    row.groupId
+  );
+  return db.prepare("SELECT * FROM earn_groups WHERE id = ?").get(row.id);
+}
+
+// Розділ видаляємо разом із його рядками — інакше вони зависають без екрана.
+function deleteEarnGroup(id) {
+  const row = db.prepare("SELECT * FROM earn_groups WHERE id = ?").get(Number(id));
+  if (!row) return false;
+  db.transaction(() => {
+    db.prepare("DELETE FROM earn_rules WHERE groupId = ?").run(row.groupId);
+    db.prepare("DELETE FROM earn_groups WHERE id = ?").run(row.id);
+  })();
+  return true;
 }
 
 function createEarnRule(data) {
+  // Рядок завжди належить існуючому розділу — звідти беремо назву й порядок.
+  const group = db.prepare("SELECT * FROM earn_groups WHERE groupId = ?").get(String(data.groupId || ""));
   const info = db.prepare(`
-    INSERT INTO earn_rules (code, groupId, groupTitle, groupOrder, title, amount, active, sortOrder)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO earn_rules (code, groupId, groupTitle, groupOrder, title, amount, valueText, active, sortOrder)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     data.code || null,
-    String(data.groupId || "custom"),
-    String(data.groupTitle || "Інше"),
-    Number(data.groupOrder) || 99,
+    group ? group.groupId : String(data.groupId || "custom"),
+    group ? group.title : String(data.groupTitle || "Інше"),
+    group ? group.sortOrder : Number(data.groupOrder) || 99,
     String(data.title),
     Number(data.amount) || 0,
+    String(data.valueText || ""),
     data.active === false ? 0 : 1,
     Number(data.sortOrder) || 0
   );
@@ -710,10 +826,21 @@ function createEarnRule(data) {
 function updateEarnRule(id, data) {
   const row = db.prepare("SELECT * FROM earn_rules WHERE id = ?").get(Number(id));
   if (!row) return null;
-  db.prepare("UPDATE earn_rules SET groupTitle = ?, title = ?, amount = ?, active = ?, sortOrder = ? WHERE id = ?").run(
-    data.groupTitle !== undefined ? String(data.groupTitle) : row.groupTitle,
+  // Рядок можна перенести в інший розділ — тоді підтягуємо його назву й порядок.
+  const group =
+    data.groupId !== undefined
+      ? db.prepare("SELECT * FROM earn_groups WHERE groupId = ?").get(String(data.groupId))
+      : null;
+
+  db.prepare(
+    "UPDATE earn_rules SET groupId = ?, groupTitle = ?, groupOrder = ?, title = ?, amount = ?, valueText = ?, active = ?, sortOrder = ? WHERE id = ?"
+  ).run(
+    group ? group.groupId : row.groupId,
+    group ? group.title : data.groupTitle !== undefined ? String(data.groupTitle) : row.groupTitle,
+    group ? group.sortOrder : row.groupOrder,
     data.title !== undefined ? String(data.title) : row.title,
     data.amount !== undefined ? Number(data.amount) : row.amount,
+    data.valueText !== undefined ? String(data.valueText) : row.valueText || "",
     data.active !== undefined ? (data.active ? 1 : 0) : row.active,
     data.sortOrder !== undefined ? Number(data.sortOrder) : row.sortOrder,
     row.id
@@ -905,6 +1032,9 @@ module.exports = {
   resolveAchievement,
   getEarnRules,
   getEarnGroups,
+  createEarnGroup,
+  updateEarnGroup,
+  deleteEarnGroup,
   createEarnRule,
   updateEarnRule,
   deleteEarnRule,

@@ -12,7 +12,7 @@ const state = {
   achievements: [],
   coinRequests: [],
   items: [],
-  rules: [],
+  earnGroups: [],
   users: [],
   settings: {},
   log: [],
@@ -115,7 +115,7 @@ const PAGES = [
   { id: "achievements", title: "Досягнення", badge: () => state.stats.pendingAchievements },
   { id: "coins", title: "Купівля PC", badge: () => state.stats.pendingCoinRequests },
   { id: "items", title: "Товари" },
-  { id: "rules", title: "Нарахування" },
+  { id: "earn", title: "Отримання" },
   { id: "users", title: "Гравці" },
   { id: "log", title: "Журнал" },
   { id: "card", title: "Мої реквізити" },
@@ -597,105 +597,226 @@ function bindItems() {
   });
 }
 
-/* ---------------- правила нарахування ---------------- */
-function viewRules() {
-  const list = state.rules
-    .map(
-      (r) => `
-    <div class="rec ${r.active ? "" : "hidden-flag"}">
-      <div class="item-row" style="grid-template-columns:1fr auto">
-        <div>
-          <div class="rec-title">${esc(r.title)}</div>
-          <div class="rec-meta">${esc(r.groupTitle)}${r.active ? "" : " · приховано"}</div>
+/* ---------------- екран «Отримання» ---------------- */
+// Тут редагується все, що гравець бачить у вкладці «БАЛАНС» під заголовком
+// «Як заробляти Prime Coin»: тексти, розділи та рядки з нагородами.
+function viewEarn() {
+  const s = state.settings;
+
+  const texts = `
+    <div class="rec">
+      <p class="hint" style="margin-top:0">Тексти екрана «Отримати Prime Coin». Кожен новий рядок у полі — окремий абзац.</p>
+      <label class="field"><span>Заголовок розділу</span><input id="e-title" value="${esc(s.earn_title || "")}" /></label>
+      <label class="field"><span>Вступний текст</span><textarea id="e-intro" rows="3">${esc(s.earn_intro || "")}</textarea></label>
+      <label class="field"><span>Примітка (виводиться після всіх розділів)</span><textarea id="e-notice" rows="5">${esc(
+        s.earn_notice || ""
+      )}</textarea></label>
+      <label class="field"><span>Підсумковий текст</span><textarea id="e-footer" rows="3">${esc(s.earn_footer || "")}</textarea></label>
+      <button class="btn" id="saveEarnTexts">Зберегти тексти</button>
+    </div>`;
+
+  const groups = state.earnGroups
+    .map((g) => {
+      const rows = g.items.length
+        ? g.items
+            .map((it) => {
+              const value = it.valueText || (it.amount > 0 ? `${fmt(it.amount)} PC` : "—");
+              return `
+              <div class="item-row" style="grid-template-columns:1fr auto;padding:8px 0;border-top:1px solid rgba(255,255,255,.08)">
+                <div>
+                  <div class="rec-title" style="font-size:14px">${esc(it.title)}${
+                it.active ? "" : ' <span class="chip pending">приховано</span>'
+              }</div>
+                </div>
+                <div class="price">${esc(value)}</div>
+              </div>
+              <div class="rec-actions">
+                <button class="btn secondary" data-rule-edit="${it.id}">Редагувати</button>
+                <button class="btn ghost" data-rule-toggle="${it.id}">${it.active ? "Приховати" : "Показати"}</button>
+                <button class="btn ghost" data-rule-del="${it.id}">Видалити</button>
+              </div>`;
+            })
+            .join("")
+        : '<div class="rec-meta" style="margin-top:8px">Рядків немає — розділ покаже лише текст.</div>';
+
+      return `
+      <div class="rec ${g.active ? "" : "hidden-flag"}">
+        <div class="item-row" style="grid-template-columns:1fr auto">
+          <div>
+            <div class="rec-title">${esc(g.title)}</div>
+            <div class="rec-meta">${g.note ? esc(g.note) : "без опису"}${g.active ? "" : " · приховано"}</div>
+          </div>
+          <div class="price">#${g.sortOrder}</div>
         </div>
-        <div class="price">${fmt(r.amount)} PC</div>
-      </div>
-      <div class="rec-actions">
-        <button class="btn secondary" data-rule-edit="${r.id}">Редагувати</button>
-        <button class="btn ghost" data-rule-toggle="${r.id}">${r.active ? "Приховати" : "Показати"}</button>
-        <button class="btn ghost" data-rule-del="${r.id}">Видалити</button>
-      </div>
-    </div>`
-    )
+        <div class="rec-actions">
+          <button class="btn secondary" data-group-edit="${g.id}">Редагувати розділ</button>
+          <button class="btn ghost" data-group-add="${g.groupId}">+ Рядок</button>
+          <button class="btn ghost" data-group-toggle="${g.id}">${g.active ? "Приховати" : "Показати"}</button>
+          <button class="btn ghost" data-group-del="${g.id}">Видалити</button>
+        </div>
+        ${rows}
+      </div>`;
+    })
     .join("");
-  return `<div class="toolbar"><button class="btn" id="addRule">+ Новий спосіб заробітку</button></div>${
-    list || empty("Правил поки немає.")
-  }`;
+
+  return `${texts}
+    <div class="toolbar"><button class="btn" id="addGroup">+ Новий розділ</button></div>
+    ${groups || empty("Розділів поки немає.")}`;
 }
 
-function ruleForm(rule) {
-  const v = rule || { groupTitle: "Інше", amount: 0, active: true, sortOrder: 0 };
+function groupForm(group) {
+  const v = group || { title: "", note: "", sortOrder: (state.earnGroups.length + 1) * 1 };
   return `
-    <h3>${rule ? "Редагувати" : "Новий спосіб заробітку"}</h3>
+    <h3>${group ? "Редагувати розділ" : "Новий розділ"}</h3>
+    <p class="sheet-sub">Розділ — це блок на екрані «Отримати Prime Coin»: заголовок, опис і список нагород.</p>
+    <label class="field"><span>Заголовок</span><input id="g-title" value="${esc(v.title)}" placeholder="🎯 Щоденні завдання" /></label>
+    <label class="field"><span>Опис (необов'язково)</span><textarea id="g-note" rows="3">${esc(v.note || "")}</textarea></label>
+    <label class="field"><span>Порядок</span><input type="number" id="g-order" value="${v.sortOrder || 0}" /></label>
+    <button class="btn" id="g-save">Зберегти</button>`;
+}
+
+function ruleForm(rule, groupId) {
+  const v = rule || { title: "", amount: 0, valueText: "", sortOrder: 0, groupId };
+  const options = state.earnGroups
+    .map((g) => `<option value="${esc(g.groupId)}"${g.groupId === v.groupId ? " selected" : ""}>${esc(g.title)}</option>`)
+    .join("");
+  return `
+    <h3>${rule ? "Редагувати рядок" : "Новий рядок"}</h3>
     <p class="sheet-sub">Рядок з'явиться на екрані «Отримати Prime Coin» — так додаються нові досягнення, завдання й місії.</p>
-    <label class="field"><span>Розділ</span><input id="r-group" value="${esc(v.groupTitle)}" placeholder="Hold'em / Турніри / Щоденні завдання" /></label>
-    <label class="field"><span>Назва</span><input id="r-title" value="${esc(v.title || "")}" /></label>
+    <label class="field"><span>Розділ</span><select id="r-group">${options}</select></label>
+    <label class="field"><span>Назва</span><input id="r-title" value="${esc(v.title)}" placeholder="🃏 Каре" /></label>
     <div class="grid2">
       <label class="field"><span>Нагорода, PC</span><input type="number" id="r-amount" value="${v.amount}" min="0" /></label>
       <label class="field"><span>Порядок</span><input type="number" id="r-order" value="${v.sortOrder}" /></label>
     </div>
+    <label class="field"><span>Текст замість суми (необов'язково)</span><input id="r-value" value="${esc(
+      v.valueText || ""
+    )}" placeholder="➡️ 50 PC" /></label>
+    <p class="hint">Залиште 0 і порожній текст — рядок буде просто пунктом списку (як в «Акціях»).</p>
     <button class="btn" id="r-save">Зберегти</button>`;
 }
 
-function bindRules() {
-  $("#addRule").onclick = () => {
-    const sheet = openSheet(ruleForm(null));
-    sheet.querySelector("#r-save").onclick = async (e) => {
-      const title = sheet.querySelector("#r-title").value.trim();
-      if (!title) return toast("Вкажіть назву", "bad");
-      e.target.disabled = true;
-      try {
-        const groupTitle = sheet.querySelector("#r-group").value.trim() || "Інше";
-        await api("/api/admin/earn-rules", {
-          method: "POST",
-          body: {
-            title,
-            groupTitle,
-            groupId: groupTitle.toLowerCase().replace(/\s+/g, "-"),
-            amount: sheet.querySelector("#r-amount").value,
-            sortOrder: sheet.querySelector("#r-order").value,
+function bindEarn() {
+  $("#saveEarnTexts").onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      const data = await api("/api/admin/settings", {
+        method: "POST",
+        body: {
+          settings: {
+            earn_title: $("#e-title").value,
+            earn_intro: $("#e-intro").value,
+            earn_notice: $("#e-notice").value,
+            earn_footer: $("#e-footer").value,
           },
-        });
-        closeSheet();
-        toast("Додано", "good");
+        },
+      });
+      state.settings = data.settings;
+      toast("Тексти збережено", "good");
+    } catch (err) {
+      fail(err);
+    } finally {
+      e.target.disabled = false;
+    }
+  };
+
+  const saveGroup = (sheet, id) => async (e) => {
+    const title = sheet.querySelector("#g-title").value.trim();
+    if (!title) return toast("Вкажіть заголовок", "bad");
+    e.target.disabled = true;
+    try {
+      const body = { title, note: sheet.querySelector("#g-note").value, sortOrder: sheet.querySelector("#g-order").value };
+      if (id) await api(`/api/admin/earn-groups/${id}`, { method: "PUT", body });
+      else await api("/api/admin/earn-groups", { method: "POST", body });
+      closeSheet();
+      toast("Збережено", "good");
+      loadPage();
+    } catch (err) {
+      e.target.disabled = false;
+      fail(err);
+    }
+  };
+
+  $("#addGroup").onclick = () => {
+    const sheet = openSheet(groupForm(null));
+    sheet.querySelector("#g-save").onclick = saveGroup(sheet, null);
+  };
+
+  root.querySelectorAll("[data-group-edit]").forEach((btn) => {
+    btn.onclick = () => {
+      const group = state.earnGroups.find((g) => String(g.id) === btn.dataset.groupEdit);
+      const sheet = openSheet(groupForm(group));
+      sheet.querySelector("#g-save").onclick = saveGroup(sheet, group.id);
+    };
+  });
+
+  root.querySelectorAll("[data-group-toggle]").forEach((btn) => {
+    btn.onclick = async () => {
+      const group = state.earnGroups.find((g) => String(g.id) === btn.dataset.groupToggle);
+      try {
+        await api(`/api/admin/earn-groups/${group.id}`, { method: "PUT", body: { active: !group.active } });
         loadPage();
       } catch (err) {
-        e.target.disabled = false;
         fail(err);
       }
     };
+  });
+
+  root.querySelectorAll("[data-group-del]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm("Видалити розділ разом з усіма його рядками?")) return;
+      try {
+        await api(`/api/admin/earn-groups/${btn.dataset.groupDel}`, { method: "DELETE" });
+        loadPage();
+      } catch (err) {
+        fail(err);
+      }
+    };
+  });
+
+  const saveRule = (sheet, id) => async (e) => {
+    const title = sheet.querySelector("#r-title").value.trim();
+    if (!title) return toast("Вкажіть назву", "bad");
+    e.target.disabled = true;
+    try {
+      const body = {
+        title,
+        groupId: sheet.querySelector("#r-group").value,
+        amount: sheet.querySelector("#r-amount").value,
+        valueText: sheet.querySelector("#r-value").value,
+        sortOrder: sheet.querySelector("#r-order").value,
+      };
+      if (id) await api(`/api/admin/earn-rules/${id}`, { method: "PUT", body });
+      else await api("/api/admin/earn-rules", { method: "POST", body });
+      closeSheet();
+      toast("Збережено", "good");
+      loadPage();
+    } catch (err) {
+      e.target.disabled = false;
+      fail(err);
+    }
   };
+
+  root.querySelectorAll("[data-group-add]").forEach((btn) => {
+    btn.onclick = () => {
+      const sheet = openSheet(ruleForm(null, btn.dataset.groupAdd));
+      sheet.querySelector("#r-save").onclick = saveRule(sheet, null);
+    };
+  });
+
+  const allRules = state.earnGroups.flatMap((g) => g.items.map((it) => ({ ...it, groupId: g.groupId })));
 
   root.querySelectorAll("[data-rule-edit]").forEach((btn) => {
     btn.onclick = () => {
-      const rule = state.rules.find((r) => String(r.id) === btn.dataset.ruleEdit);
-      const sheet = openSheet(ruleForm(rule));
-      sheet.querySelector("#r-save").onclick = async (e) => {
-        e.target.disabled = true;
-        try {
-          await api(`/api/admin/earn-rules/${rule.id}`, {
-            method: "PUT",
-            body: {
-              title: sheet.querySelector("#r-title").value,
-              groupTitle: sheet.querySelector("#r-group").value,
-              amount: sheet.querySelector("#r-amount").value,
-              sortOrder: sheet.querySelector("#r-order").value,
-            },
-          });
-          closeSheet();
-          toast("Збережено", "good");
-          loadPage();
-        } catch (err) {
-          e.target.disabled = false;
-          fail(err);
-        }
-      };
+      const rule = allRules.find((r) => String(r.id) === btn.dataset.ruleEdit);
+      const sheet = openSheet(ruleForm(rule, rule.groupId));
+      sheet.querySelector("#r-save").onclick = saveRule(sheet, rule.id);
     };
   });
 
   root.querySelectorAll("[data-rule-toggle]").forEach((btn) => {
     btn.onclick = async () => {
-      const rule = state.rules.find((r) => String(r.id) === btn.dataset.ruleToggle);
+      const rule = allRules.find((r) => String(r.id) === btn.dataset.ruleToggle);
       try {
         await api(`/api/admin/earn-rules/${rule.id}`, { method: "PUT", body: { active: !rule.active } });
         loadPage();
@@ -1170,7 +1291,7 @@ async function loadPage() {
     });
 
     if (state.page === "items") state.items = (await api("/api/admin/items")).items;
-    if (state.page === "rules") state.rules = (await api("/api/admin/earn-rules")).rules;
+    if (state.page === "earn") state.earnGroups = (await api("/api/admin/earn")).groups;
     if (state.page === "users") state.users = (await api("/api/admin/users")).users;
     if (state.page === "card") state.cards = (await api("/api/admin/cards")).cards;
     if (state.page === "log") {
@@ -1187,7 +1308,7 @@ async function loadPage() {
       achievements: viewAchievements,
       coins: viewCoins,
       items: viewItems,
-      rules: viewRules,
+      earn: viewEarn,
       users: viewUsers,
       log: viewLog,
       card: viewCard,
@@ -1200,7 +1321,7 @@ async function loadPage() {
       achievements: bindAchievements,
       coins: bindCoins,
       items: bindItems,
-      rules: bindRules,
+      earn: bindEarn,
       users: bindUsers,
       log: bindLog,
       card: bindCard,

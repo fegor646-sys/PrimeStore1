@@ -317,71 +317,57 @@ function openItem(id) {
 }
 
 /* ---------------- екран: баланс ---------------- */
-// Блок «Як заробляти Prime Coin» — фіксований текст (не з бази), щоб гравець
-// завжди бачив повне й консистентне пояснення правил нарахування.
+// Блок «Як заробляти Prime Coin» повністю приходить з бази: заголовок, вступ,
+// розділи з рядками та примітки редагуються в адмінці (вкладка «Отримання»).
+function earnParagraphs(text, cls = "small muted") {
+  return String(text || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => `<p class="${cls}" style="line-height:1.6;margin:0 0 6px">${esc(line)}</p>`)
+    .join("");
+}
+
 function earnInfoBlock() {
+  const s = state.settings || {};
+  const groups = state.earn || [];
+
+  const groupsHtml = groups
+    .map((g) => {
+      const rows = (g.items || [])
+        .map((it) => {
+          const value = it.valueText || (it.amount > 0 ? `${fmt(it.amount)} PC` : "");
+          return `<div class="earn-row"><span>${esc(it.title)}</span>${value ? `<b>${esc(value)}</b>` : ""}</div>`;
+        })
+        .join("");
+      if (!rows && !g.note) return "";
+      return `
+        <div class="earn-group">
+          <h4>${esc(g.title)}</h4>
+          ${g.note ? `<p class="small muted" style="line-height:1.5;margin:0 0 8px">${esc(g.note)}</p>` : ""}
+          ${rows}
+        </div>`;
+    })
+    .join("");
+
   return `
-    <div class="section-title"><span class="rhomb">◆</span>💰 Як заробляти Prime Coin?<span class="rhomb">◆</span></div>
-    <div class="card" style="padding:14px 16px;margin-bottom:14px">
-      <p class="small" style="line-height:1.6;margin:0">Prime Coin — це внутрішня валюта PRIME CLUB, яку можна обмінювати на ігрові фішки, турнірні квитки, прокрути PRIME Mystery Slot, VIP-статус, фірмовий мерч та інші нагороди в PRIME STORE.</p>
-    </div>
-
-    <div class="earn-group">
-      <h4>💸 5% від тижневого рейку</h4>
-      <p class="small muted" style="line-height:1.5;margin:0 0 8px">Щотижня ви автоматично отримуєте 5% Prime Coin від суми сплаченого рейку.</p>
-      <div class="earn-row"><span>Рейк за тиждень — 1 000 грн</span><b>➡️ 50 PC</b></div>
-    </div>
-
-    <div class="earn-group">
-      <h4>💳 5% від кожного депозиту</h4>
-      <p class="small muted" style="line-height:1.5;margin:0 0 8px">За кожне поповнення рахунку ви автоматично отримуєте 5% Prime Coin від суми депозиту.</p>
-      <div class="earn-row"><span>Депозит — 1 000 грн</span><b>➡️ 50 PC</b></div>
-    </div>
-
-    <div class="earn-group">
-      <h4>♠️ Покерні комбінації — Hold'em</h4>
-      <div class="earn-row"><span>🃏 Каре</span><b>50 PC</b></div>
-      <div class="earn-row"><span>🃏 Стріт-флеш</span><b>180 PC</b></div>
-      <div class="earn-row"><span>🃏 Роял-флеш</span><b>200 PC</b></div>
-    </div>
-
-    <div class="earn-group">
-      <h4>♠️ Покерні комбінації — Omaha</h4>
-      <div class="earn-row"><span>🃏 Каре</span><b>40 PC</b></div>
-      <div class="earn-row"><span>🃏 Стріт-флеш</span><b>180 PC</b></div>
-      <div class="earn-row"><span>🃏 Роял-флеш</span><b>150 PC</b></div>
-    </div>
-
-    <div class="earn-group">
-      <h4>🏆 Турнірні досягнення</h4>
-      <div class="earn-row"><span>💥 Кожен нокаут</span><b>10 PC</b></div>
-      <div class="earn-row"><span>💰 Потрапляння в призову зону (ITM)</span><b>10 PC</b></div>
-      <div class="earn-row"><span>🎯 Фінальний стіл</span><b>25 PC</b></div>
-      <div class="earn-row"><span>🥇 Перемога в турнірі</span><b>100 PC</b></div>
-    </div>
-
-    <div class="card" style="padding:14px 16px;margin-bottom:14px">
-      <p class="small" style="line-height:1.6;margin:0 0 8px"><b>⚠️ Prime Coin за покерні комбінації та турнірні досягнення не нараховуються автоматично.</b></p>
-      <p class="small muted" style="line-height:1.6;margin:0 0 6px">Для отримання нагороди необхідно через бот:</p>
-      <p class="small muted" style="line-height:1.6;margin:0">📸 завантажити скріншот досягнення;<br/>✅ дочекатися перевірки адміністрацією.</p>
-      <p class="small muted" style="line-height:1.6;margin:8px 0 0">Після підтвердження Prime Coin будуть зараховані на ваш баланс.</p>
-    </div>
-
-    <div class="earn-group">
-      <h4>🎁 Акції та спеціальні події</h4>
-      <p class="small muted" style="line-height:1.5;margin:0 0 6px">Prime Coin також можна буде отримувати за участь у:</p>
-      <ul class="small muted" style="margin:0 0 4px;padding-left:18px;line-height:1.7">
-        <li>святкових акціях;</li>
-        <li>конкурсах;</li>
-        <li>спеціальних місіях;</li>
-        <li>турнірних серіях;</li>
-        <li>інших активностях PRIME CLUB.</li>
-      </ul>
-    </div>
-
-    <div class="card" style="padding:14px 16px;margin-bottom:14px">
-      <p class="small" style="line-height:1.6;margin:0">💎 Грайте, виконуйте досягнення, беріть участь в акціях, накопичуйте Prime Coin та обмінюйте їх на нагороди у PRIME STORE!</p>
-    </div>`;
+    <div class="section-title"><span class="rhomb">◆</span>${esc(s.earn_title || "Як заробляти Prime Coin?")}<span class="rhomb">◆</span></div>
+    ${
+      s.earn_intro
+        ? `<div class="card" style="padding:14px 16px;margin-bottom:14px">${earnParagraphs(s.earn_intro, "small")}</div>`
+        : ""
+    }
+    ${groupsHtml}
+    ${
+      s.earn_notice
+        ? `<div class="card" style="padding:14px 16px;margin-bottom:14px">${earnParagraphs(s.earn_notice)}</div>`
+        : ""
+    }
+    ${
+      s.earn_footer
+        ? `<div class="card" style="padding:14px 16px;margin-bottom:14px">${earnParagraphs(s.earn_footer, "small")}</div>`
+        : ""
+    }`;
 }
 
 // Заявки на купівлю Prime Coin: щойно адмін надішле свої реквізити, вони
